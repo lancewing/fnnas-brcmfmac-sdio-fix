@@ -14,7 +14,7 @@ set -u
 set -o pipefail
 
 NAME="wifi-watchdog"
-VERSION="1.0.0"
+VERSION="1.1.0"
 
 # ---------------------- 默认配置（可被配置文件覆盖）----------------------
 WIFI_IFACE="wlan0"               # 无线网卡接口名
@@ -37,7 +37,9 @@ CONF_FILE="${WIFI_WATCHDOG_CONF:-/etc/wifi-watchdog.conf}"
 NM_CONF_DIR="/etc/NetworkManager/conf.d"
 NM_CONF_FILE="$NM_CONF_DIR/99-wifi-watchdog-no-random-mac.conf"
 STATE_DIR="/var/lib/wifi-watchdog"
-RESET_LOG="$STATE_DIR/reset-times"
+RESET_LOG="$STATE_DIR/reset-times"      # 所有修复尝试的时间戳（用于冷却与失败计数）
+SUCCESS_LOG="$STATE_DIR/success-times"  # 成功修复的时间戳（用于每小时上限）
+ALERT_LOG="$STATE_DIR/last-alert"       # 人工介入告警的节流时间戳
 LOCK_FILE="/run/wifi-watchdog.lock"
 
 # ------------------------------ 载入配置 ------------------------------
@@ -61,8 +63,15 @@ rotate_log() {
 
 log() {
     local level="$1"; shift
-    local line
-    line="$(date '+%Y-%m-%d %H:%M:%S') [$level] $*"
+    local line ts="" now_epoch file_epoch
+    now_epoch=$(date +%s 2>/dev/null || echo 0)
+    file_epoch=$(stat -c %Y "${BASH_SOURCE[0]}" 2>/dev/null || echo 0)
+    # 开机初期 RTC 未同步时 date 可能回到往年，此时省略自带时间戳，
+    # 让 rsyslog/journald 标注真实接收时间，避免日志出现「2025-06-26」误导排查
+    if [[ -z "$file_epoch" || "$file_epoch" -eq 0 || "$now_epoch" -ge "$((file_epoch - 86400))" ]]; then
+        ts="$(date '+%Y-%m-%d %H:%M:%S') "
+    fi
+    line="${ts}[$level] $*"
     printf '%s\n' "$line"
     if [[ -n "$LOG_FILE" && "$LOG_FILE" != "none" ]]; then
         printf '%s\n' "$line" >> "$LOG_FILE" 2>/dev/null || true
@@ -182,6 +191,53 @@ verify_mac_policy() {
     fi
 }
 
+# ---------------------------------------------------------------------
+# 判断 NM 是否已进入 need-auth / no-secrets 凭据失效态
+# 此状态下单纯 disconnect + con up 常无法读取密钥，必须重启 NM 清状态
+# ---------------------------------------------------------------------
+need_full_reset() {
+    local st
+    st=$(nmcli -t -f DEVICE,STATE device status 2>/dev/null | awk -F: -v d="$WIFI_IFACE" '$1==d{print $2; exit}')
+    [[ "$st" == "failed" || "$st" == "need-auth" ]] && return 0
+    if have journalctl && journalctl -u NetworkManager --since "-3 min" --no-pager 2>/dev/null | \
+       grep -q 'no secrets: The connection was modified'; then
+        return 0
+    fi
+    return 1
+}
+
+# ---------------------------------------------------------------------
+# 启动即校验并应用 MAC 策略，运行期定期复查
+# 策略已符合时不做任何断网操作；仅当缺失/被 OTA 或飞牛网络服务改回随机 MAC 时才修复
+# 返回 0 = 已符合；1 = 执行过修复
+# ---------------------------------------------------------------------
+ensure_mac_policy() {
+    local need_apply=0 val
+    if [[ ! -f "$NM_CONF_FILE" ]] || \
+       ! grep -q 'wifi.scan-rand-mac-address=false' "$NM_CONF_FILE" || \
+       ! grep -q 'wifi.cloned-mac-address=permanent' "$NM_CONF_FILE"; then
+        need_apply=1
+    fi
+    if [[ -n "$WIFI_CONNECTION" ]] && have nmcli; then
+        val=$(nmcli -g 802-11-wireless.cloned-mac-address con show "$WIFI_CONNECTION" 2>/dev/null | tr -d '\r[:space:]')
+        [[ "$val" == "permanent" || "$val" == "--" ]] || need_apply=1
+    fi
+    if [[ $need_apply -eq 0 ]]; then
+        log DEBUG "MAC 策略校验通过（全局与连接均为固定真实 MAC）"
+        return 0
+    fi
+    log WARN "检测到 MAC 随机化策略缺失或被改动，立即重新应用"
+    write_nm_conf
+    fix_profile_mac
+    if [[ "$DRY_RUN" -eq 0 ]]; then
+        systemctl restart NetworkManager >/dev/null 2>&1 || log WARN "NetworkManager 重启失败"
+        wait_nm_ready || log WARN "NetworkManager 未在预期时间内就绪"
+        check_health || con_up || true
+    fi
+    verify_mac_policy
+    return 1
+}
+
 # ------------------------------ 连接动作 ------------------------------
 con_up() {
     local out rc
@@ -227,16 +283,22 @@ wait_healthy() {
 repair_once() {
     log WARN "===== 开始 WiFi 网络重置流程 ====="
     resolve_connection || return 1
-    local ok=0
+    local ok=0 full_reset=0
+    if need_full_reset; then
+        log WARN "检测到 need-auth/no-secrets 凭据失效态，跳过软重连，直接执行网络重置"
+        full_reset=1
+    fi
 
     # 第一级：软重连（不断网络服务，只重新激活连接）
-    log INFO "[1/3] 软重连：断开后重新激活连接"
-    nmcli device disconnect "$WIFI_IFACE" >/dev/null 2>&1 || true
-    sleep 2
-    con_up || true
-    if wait_healthy 10; then
-        log INFO "软重连成功，WiFi 已恢复"
-        ok=1
+    if [[ $full_reset -eq 0 ]]; then
+        log INFO "[1/3] 软重连：断开后重新激活连接"
+        nmcli device disconnect "$WIFI_IFACE" >/dev/null 2>&1 || true
+        sleep 2
+        con_up || true
+        if wait_healthy 10; then
+            log INFO "软重连成功，WiFi 已恢复"
+            ok=1
+        fi
     fi
 
     # 第二级：WiFi 网络重置（接口复位 + 清 IP + 重启 NetworkManager + 重扫）
@@ -294,23 +356,72 @@ repair_once() {
 }
 
 # --------------------------- 频率/冷却控制 ---------------------------
+# 只保留 2 小时内的时间戳，避免状态文件长期增长
+trim_time_log() {
+    local file="$1" now t tmp
+    [[ -f "$file" ]] || return 0
+    now=$(date +%s)
+    tmp=$(mktemp)
+    while read -r t; do
+        [[ "$t" =~ ^[0-9]+$ ]] || continue
+        (( t <= now && now - t <= 7200 )) && printf '%s\n' "$t" >> "$tmp"
+    done < "$file"
+    mv -f "$tmp" "$file" 2>/dev/null || rm -f "$tmp"
+}
+
+# 自上次成功修复以来的连续失败次数
+consecutive_fails() {
+    local last_success=0 t n=0
+    [[ -f "$SUCCESS_LOG" ]] && last_success=$(tail -n 1 "$SUCCESS_LOG" 2>/dev/null | tr -d '[:space:]')
+    [[ "$last_success" =~ ^[0-9]+$ ]] || last_success=0
+    [[ -f "$RESET_LOG" ]] || { printf '%s' "$n"; return 0; }
+    while read -r t; do
+        [[ "$t" =~ ^[0-9]+$ ]] || continue
+        (( t > last_success )) && n=$((n + 1))
+    done < "$RESET_LOG"
+    printf '%s' "$n"
+}
+
 can_reset() {
-    local now last=0 t cnt=0
+    local now last=0 t cnt=0 fails since base
     now=$(date +%s)
     [[ -f "$RESET_LOG" ]] && last=$(tail -n 1 "$RESET_LOG" 2>/dev/null | tr -d '[:space:]')
-    [[ -n "${last:-}" ]] || last=0
-    if (( now - last < RESET_COOLDOWN )); then
-        log WARN "距离上次修复不足 ${RESET_COOLDOWN}s，处于冷却期"
+    [[ "$last" =~ ^[0-9]+$ ]] || last=0
+
+    # 开机初期 RTC 未同步时 date 可能回到往年，历史时间戳会变成「未来」，
+    # 不加保护会同时误判冷却期与每小时上限，令守护长时间完全不修复
+    if (( last > now )); then
+        log WARN "检测到系统时钟未同步/回拨（now=$now < 上次尝试=$last），跳过限流检查"
+        return 0
+    fi
+
+    base="${RESET_COOLDOWN:-0}"
+    (( base > 0 )) || base=1
+    since=$base
+    fails=$(consecutive_fails)
+    if (( fails >= 3 )); then
+        # 连续失败指数退避：2x/4x/8x ... 上限 600s，避免高频重启网络
+        local i
+        for ((i = 3; i <= fails && i <= 10; i++)); do
+            since=$((since * 2))
+        done
+        (( since > 600 )) && since=600
+        log WARN "连续修复失败 $fails 次，退避间隔提升至 ${since}s"
+    fi
+    if (( now - last < since )); then
+        log WARN "距离上次修复不足 ${since}s，处于冷却期"
         return 1
     fi
-    if [[ -f "$RESET_LOG" ]]; then
+
+    # 每小时上限只统计成功修复，失败由上面的指数退避控制，避免占满额度后彻底停摆
+    if [[ -f "$SUCCESS_LOG" ]]; then
         while read -r t; do
-            [[ -z "${t:-}" ]] && continue
-            if (( now - t <= 3600 )); then cnt=$((cnt + 1)); fi
-        done < "$RESET_LOG"
+            [[ "$t" =~ ^[0-9]+$ ]] || continue
+            (( t <= now && now - t <= 3600 )) && cnt=$((cnt + 1))
+        done < "$SUCCESS_LOG"
     fi
     if (( cnt >= MAX_RESETS_PER_HOUR )); then
-        log ERROR "一小时内已修复 $cnt 次，达到上限，暂停自动修复"
+        log ERROR "一小时内已成功修复 $cnt 次，达到上限，暂停自动修复"
         return 1
     fi
     return 0
@@ -320,15 +431,30 @@ record_reset() {
     [[ "$DRY_RUN" -eq 1 ]] && return 0
     mkdir -p "$STATE_DIR" 2>/dev/null || true
     date +%s >> "$RESET_LOG" 2>/dev/null || true
+    trim_time_log "$RESET_LOG"
+}
+
+record_success() {
+    [[ "$DRY_RUN" -eq 1 ]] && return 0
+    mkdir -p "$STATE_DIR" 2>/dev/null || true
+    date +%s >> "$SUCCESS_LOG" 2>/dev/null || true
+    trim_time_log "$SUCCESS_LOG"
 }
 
 # ------------------------------ 守护主循环 ------------------------------
 main_daemon() {
     log INFO "$NAME $VERSION 启动 (iface=$WIFI_IFACE, interval=${CHECK_INTERVAL}s, threshold=${FAIL_THRESHOLD}, random_mac=disabled)"
     resolve_connection || log WARN "连接名未解析成功，将在修复阶段重试"
-    local fails=0
+    if ensure_mac_policy; then
+        log INFO "MAC 策略已就绪（启动自检通过）"
+    fi
+    local fails=0 loop=0 now=0 last_alert=0
 
     while true; do
+        loop=$((loop + 1))
+        # 每 20 轮复查一次 MAC 策略，防止 OTA 或飞牛网络服务把配置改回随机 MAC
+        (( loop % 20 == 0 )) && ensure_mac_policy || true
+
         if check_health; then
             if (( fails > 0 )); then
                 log INFO "WiFi 已恢复正常（此前连续失败 $fails 次）"
@@ -340,11 +466,21 @@ main_daemon() {
             if (( fails >= FAIL_THRESHOLD )) && can_reset; then
                 record_reset
                 if repair_once; then
+                    record_success
                     fails=0
                 elif [[ "$AUTO_REBOOT" == "1" ]] && (( fails >= REBOOT_AFTER_FAILS )); then
                     log ERROR "连续失败 $fails 次，触发自动重启系统"
                     sync
                     systemctl reboot >/dev/null 2>&1 || true
+                elif [[ "$AUTO_REBOOT" != "1" ]] && (( fails >= REBOOT_AFTER_FAILS )); then
+                    now=$(date +%s)
+                    last_alert=0
+                    [[ -f "$ALERT_LOG" ]] && last_alert=$(cat "$ALERT_LOG" 2>/dev/null | tr -d '[:space:]')
+                    [[ "$last_alert" =~ ^[0-9]+$ ]] || last_alert=0
+                    if (( now - last_alert >= 600 )); then
+                        log ERROR "连续 $fails 次修复失败且未开启 AUTO_REBOOT，请人工检查 WiFi 密码/路由器；或在 $CONF_FILE 设置 AUTO_REBOOT=1"
+                        echo "$now" > "$ALERT_LOG" 2>/dev/null || true
+                    fi
                 fi
             fi
         fi

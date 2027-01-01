@@ -1,0 +1,5 @@
+# 固件与 NVRAM 文件按二进制处理，禁止行尾转换
+*.bin binary
+*.blob binary
+# Shell 脚本强制 LF，避免 Windows core.autocrlf 转换出 \r 导致 Linux 执行失败
+*.sh text eol=lf

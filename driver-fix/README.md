@@ -168,8 +168,9 @@ sudo tail -f /var/log/fnnas-brcmfmac-sdio-fix.log
 3. **CLM blob（可选）**：若本地目录或官方源提供 `<芯片>-sdio.clm_blob`，安装到 `/lib/firmware/brcm/`；BCM4339 官方源没有该文件时自动跳过，不影响整体修复。
 4. **NVRAM**：自动探测板级文件名；优先安装本地目录/缓存中的板级 NVRAM，否则把通用 `.txt` 的 `country` 改为 `CN`。
 5. **省电与 P2P**：写 NetworkManager 配置 `wifi.powersave=2` 关闭省电（博通网卡在省电模式下更容易掉线）。
-6. **缓存与自恢复**：本地目录/下载得到的文件同时存入 `/etc/fnnas-brcmfmac-sdio-fix/cache/`；开机服务校验并在必要时恢复。
-7. 重载无线驱动与 NetworkManager；**regulatory.db 需要重启内核才会重新校验**，脚本完成后请重启一次。
+6. **缓存与自恢复**：本地目录/下载得到的文件同时存入 `/etc/fnnas-brcmfmac-sdio-fix/cache/`；开机服务校验并在必要时恢复（按内容校验，不污染备份目录）。
+7. 重载无线驱动与 NetworkManager；**regulatory.db 需要重启内核才会重新校验**，且 `modprobe -r brcmfmac` 常因驱动正在使用而失败，所以替换过文件后**必须通过重启才会生效**，重启后再跑 `--check` 确认。
+8. **不替换无线固件 `.bin`**：实测 Android `bcmdhd` 固件与本机型 FNOS 的 brcmfmac 不兼容（见下方实测警告）；`--check` 会核对 `dmesg` 中已加载的固件版本并与文件比对，驱动未完成初始化时直接报 `[FAIL]`。
 
 原文件备份在 `/var/backups/fnnas-brcmfmac-sdio-fix/`，需要回退时可从中取回。
 
@@ -180,29 +181,37 @@ sudo tail -f /var/log/fnnas-brcmfmac-sdio-fix.log
 重启后执行：
 
 ```bash
-sudo dmesg | grep -E 'regulatory|clm_blob|brcmfmac'
-# 期望：没有 "malformed or signature is missing/invalid"
+sudo dmesg | grep -E 'regulatory|clm_blob|brcmfmac|Firmware: BCM'
+# 期望：没有 "malformed or signature is missing/invalid"，且打印 "Firmware: BCM4339/2 ... version ..."
+# 若缺失 Firmware 行 / wlan0 未创建，多因替换了不兼容固件，请还原原厂 /lib/firmware/brcm/brcmfmac4339-sdio.bin
 # "no clm_blob available" 在 BCM4339 上是可选提示；若 5GHz 信道明显受限，再从本地目录提供独立 CLM blob
 
 iw reg get | head -3
-# 期望：country CN
+# 期望：country CN（普通用户 PATH 可能不含 /usr/sbin，请用 sudo iw reg get）
 
 iw dev wlan0 link
 # 观察数小时：不再出现周期性 ASSOC-REJECT / 4-Way Handshake failed
 
 sudo /usr/local/sbin/fnnas-brcmfmac-sdio-fix --check
-# 期望：全部 [OK]
+# 期望：无 [FAIL]；板级 NVRAM 缺失而使用通用 .txt(country=CN) 在本机型属正常
 ```
 
-若仍出现 `ASSOC-REJECT status_code=16`，请重点检查第 4 项的板级 NVRAM 是否真的到位；那是最难自动获取的一项。
+若仍出现 `ASSOC-REJECT status_code=16`，先确认 watchdog 已启用（见下一节）；驱动层的 `regulatory.db` / 监管域 / 省电已正确时，周期性失联多来自随机 MAC 与 `no-secrets` 状态机，需由方案 B 兜底。
+
+### 实测警告：不要替换 BCM4339 固件 `.bin`
+
+2027-01-01 在同型号设备上的受控实验（两组均通过网线兜底并完整还原）：仅替换 `/lib/firmware/brcm/brcmfmac4339-sdio.bin` 为 Android EMMC 备份提取的 `fw_bcm4339a0_ag.bin`（`Version: 6.37.45.15`，`bcmdhd` 固件），以及同时配套替换板级 NVRAM `brcmfmac4339-sdio.JP-TVbox,rk3566.bin`，**重启后均无法创建 `wlan0`**，`dmesg` 中不再出现 `brcmf_c_preinit_dcmds: Firmware:` 行。还原 FNOS 原厂固件（`6.37.32.RC23.34.42`）后立刻恢复。
+
+结论：Android `bcmdhd` 固件不适用于 FNOS 的 `brcmfmac`；本机使用原厂固件 + 通用 `brcmfmac4339-sdio.txt`（`country=CN`）即可稳定，板级 NVRAM 非必需。
 
 ---
 
 ## 九、与网络自愈脚本的关系
 
 - 本目录的方案是**治本**，解决驱动 / 固件配置。
-- `../watchdog/` 是**可选兜底**，负责连接层面的自动重连，默认不随本脚本启用。
-- 如果你只想要治本，装完本脚本即可；如果现场无线环境仍不稳定，再执行：
+- `../watchdog/` 负责连接层面的自动重连，**代码默认不启用，但实测强烈建议启用**：2026-12-22 的故障中方案 A 已全部生效、系统全程存活，却因 watchdog 未启用，在 `no-secrets` + 随机 MAC 状态下连续失联约 3 天，最终只能断电恢复。驱动层治本防不住运行期凭据状态机死循环。
+
+因此装完本脚本后建议一并启用：
 
 ```bash
 sudo bash ../watchdog/install.sh --enable-watchdog

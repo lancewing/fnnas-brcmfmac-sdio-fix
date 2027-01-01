@@ -2,11 +2,16 @@
 # ==============================================================================
 # fnnas-brcmfmac-sdio-fix.sh — 飞牛OS(FNOS) brcmfmac WiFi 驱动层诊断与修复
 #
-# 针对日志中已确认的四个底层问题：
+# 针对日志中已确认的底层问题：
 #   1. regulatory.db 签名验证失败 -> 回退 WORLD 域，5GHz 信道受限
-#   2. brcmfmac CLM blob 缺失     -> 国家信道表不可用
-#   3. 板级 NVRAM 文件缺失        -> 使用错误/通用硬件参数
-#   4. 固件版本过旧 (2016)        -> 兼容性与稳定性差
+#   2. brcmfmac CLM blob 缺失     -> 国家信道表不可用（BCM4339 已内嵌，可选）
+#   3. NVRAM country 非 CN        -> 由通用 .txt 或板级 NVRAM 修正
+#   4. 省电 / 随机 MAC 导致掉线   -> 持久化关闭省电，联动 watchdog 兜底
+#
+# 重要实测结论：本脚本不替换无线固件 .bin。
+# BCM4339 的 FNOS 原厂固件 (6.37.32.RC23.34.42) 已验证稳定；
+# 从 Android bcmdhd 备份提取的 6.37.45.15 会使驱动在 preinit 阶段失败、
+# 无法创建 wlan0（实测只换固件与固件+NVRAM 成对更换均复现）。
 # 同时把修复文件缓存到 /etc，供 OTA 更新后自动恢复。
 #
 # 由 WorkBuddy 协助编写与验证。项目地址: https://github.com/<your-name>/fnnas-brcmfmac-sdio-fix
@@ -16,7 +21,7 @@ set -u
 set -o pipefail
 
 NAME="fnnas-brcmfmac-sdio-fix"
-VERSION="1.1.0"
+VERSION="1.2.0"
 
 CHIP="${CHIP:-brcmfmac4339}"                 # 由 dmesg 自动探测，失败时用此默认值
 BOARD_NVRAM="${BOARD_NVRAM:-}"               # 板级 NVRAM 文件名，留空则自动探测
@@ -39,6 +44,15 @@ URL_CLM="https://git.kernel.org/pub/scm/linux/kernel/git/firmware/linux-firmware
 ISSUES=0
 
 have() { command -v "$1" >/dev/null 2>&1; }
+
+# iw 常位于 /usr/sbin（Debian 系普通用户 PATH 不含此目录），统一解析一次
+iw_bin() {
+    local bin
+    bin=$(command -v iw 2>/dev/null || true)
+    [[ -n "$bin" ]] && { printf '%s\n' "$bin"; return 0; }
+    [[ -x /usr/sbin/iw ]] && { printf '%s\n' /usr/sbin/iw; return 0; }
+    return 1
+}
 
 log() {
     local level="$1"; shift
@@ -81,27 +95,31 @@ detect_board_nvram() {
         BOARD_NVRAM="$hit"
         return 0
     fi
-    # 从固件目录中已存在的板级文件推断
-    local f
-    for f in "$BRCM_DIR"/"${CHIP}"-sdio.*.bin; do
-        [[ -e "$f" ]] || continue
-        BOARD_NVRAM="${f##*/}"
-        return 0
-    done
-    # 从离线缓存目录中推断
-    for f in "$CACHE_DIR"/"${CHIP}"-sdio.*.bin; do
-        [[ -e "$f" ]] || continue
-        BOARD_NVRAM="${f##*/}"
-        return 0
+    # 从固件目录/缓存中推断：跳过符号链接（FNOS 的 wetek,hub.bin 是固件别名），
+    # 并要求含 NVRAM 键值，避免把固件二进制误判为板级 NVRAM
+    local f dir
+    for dir in "$BRCM_DIR" "$CACHE_DIR"; do
+        for f in "$dir"/"${CHIP}"-sdio.*.bin; do
+            [[ -f "$f" && ! -L "$f" ]] || continue
+            head -c 4096 "$f" 2>/dev/null | grep -qE '^(boardtype|ccode|sromrev|devid)=' || continue
+            BOARD_NVRAM="${f##*/}"
+            return 0
+        done
     done
 }
 
 # ------------------------------ 诊断项 ------------------------------
 check_firmware_version() {
-    local v
+    local v loaded_ver fw_file="$BRCM_DIR/${CHIP}-sdio.bin"
     v=$(dmesg 2>/dev/null | grep -aoE "Firmware: BCM[0-9]+/[^ ]+ wl0: .*version [0-9A-Za-z.]+" | head -1 || true)
     if [[ -n "$v" ]]; then
         report INFO "固件: $v"
+        loaded_ver=$(printf '%s\n' "$v" | sed -nE 's/.*version ([0-9A-Za-z.]+).*/\1/p' | head -1 || true)
+        if [[ -n "$loaded_ver" && -s "$fw_file" ]] && ! grep -aqF "$loaded_ver" "$fw_file" 2>/dev/null; then
+            report WARN "固件文件 $fw_file 不含当前加载版本 $loaded_ver（可能已替换新固件但尚未重启生效）"
+        fi
+    elif [[ -s "$fw_file" ]]; then
+        report FAIL "内核未打印 Firmware 版本，驱动可能未完成初始化（常见于替换了不兼容的固件；请还原原厂 $fw_file 后重启）"
     else
         report WARN "无法从 dmesg 读取固件版本（可能权限不足或驱动未加载）"
     fi
@@ -131,12 +149,10 @@ check_regdb_signature() {
 }
 
 check_regdom() {
-    if ! have iw; then
-        report WARN "未安装 iw，无法检查当前监管域"
-        return
-    fi
+    local iwbin
+    iwbin=$(iw_bin) || { report WARN "未找到 iw，无法检查当前监管域"; return; }
     local reg
-    reg=$(iw reg get 2>/dev/null | grep -oE 'country [A-Z]{2}' | head -1 || true)
+    reg=$("$iwbin" reg get 2>/dev/null | grep -oE 'country [A-Z]{2}' | head -1 || true)
     if [[ "$reg" == "country CN" ]]; then
         report OK "当前监管域: CN"
     else
@@ -169,16 +185,19 @@ check_nvram() {
     elif [[ -s "$generic" ]]; then
         local c
         c=$(grep -iE '^country=' "$generic" | head -1 || true)
-        report WARN "板级 NVRAM 缺失，使用通用 $generic（${c:-未设置 country}）"
+        # 实测 FNOS 机型使用通用 .txt（country=CN）即可稳定连接，板级 NVRAM 并非必需
+        report INFO "使用通用 NVRAM $generic（${c:-未设置 country}；该机型实测稳定）"
     else
         report FAIL "板级 NVRAM 与通用 NVRAM 均缺失，驱动只能使用内置默认值"
     fi
 }
 
 check_powersave() {
-    if have iw && ip link show dev "$WIFI_IFACE" >/dev/null 2>&1; then
+    local iwbin
+    iwbin=$(iw_bin) || iwbin=""
+    if [[ -n "$iwbin" ]] && ip link show dev "$WIFI_IFACE" >/dev/null 2>&1; then
         local ps
-        ps=$(iw dev "$WIFI_IFACE" get power_save 2>/dev/null || true)
+        ps=$("$iwbin" dev "$WIFI_IFACE" get power_save 2>/dev/null || true)
         [[ "$ps" == "Power save: off" ]] && report OK "WiFi 省电已关闭" || report WARN "WiFi 省电状态: ${ps:-未知}，BCM4339 建议关闭"
     fi
     if [[ -f "$NM_CONF" ]] && grep -q 'wifi.powersave=2' "$NM_CONF"; then
@@ -202,6 +221,41 @@ check_persistence() {
     fi
 }
 
+# 联动体检：驱动层修好但运行期掉线无人自愈、随机 MAC 未禁，仍会导致设备失联
+check_watchdog() {
+    local watchdog_bin="/usr/local/sbin/wifi-watchdog"
+    local wd_conf="/etc/NetworkManager/conf.d/99-wifi-watchdog-no-random-mac.conf"
+    local active=0 mac_ok=0
+    systemctl is-active --quiet wifi-watchdog.service 2>/dev/null && active=1
+    if [[ -f "$wd_conf" ]] && \
+       grep -q 'wifi.scan-rand-mac-address=false' "$wd_conf" && \
+       grep -q 'wifi.cloned-mac-address=permanent' "$wd_conf"; then
+        mac_ok=1
+    fi
+    if [[ $active -eq 1 ]]; then
+        report OK "网络自愈守护 wifi-watchdog.service 运行中"
+    else
+        report WARN "网络自愈守护未启用：驱动层修复无法处理运行期掉线（掉线后仍需断电重启）"
+        report INFO "建议启用：cd watchdog && sudo bash install.sh --enable-watchdog"
+    fi
+    if [[ $mac_ok -eq 1 ]]; then
+        report OK "NetworkManager 已持久化禁用 WiFi 随机 MAC"
+    else
+        report WARN "未检测到禁用随机 MAC 的 NetworkManager 配置，扫描仍可能使用随机 MAC"
+        report INFO "可单独执行：sudo $watchdog_bin --fix-mac"
+    fi
+    if [[ $active -eq 1 && $mac_ok -eq 1 ]] && have nmcli; then
+        local conn val
+        conn=$(nmcli -g GENERAL.CONNECTION device show "$WIFI_IFACE" 2>/dev/null | tr -d '\r' | sed '/^--$/d')
+        if [[ -n "$conn" ]]; then
+            val=$(nmcli -g 802-11-wireless.cloned-mac-address con show "$conn" 2>/dev/null | tr -d '\r[:space:]')
+            if [[ -n "$val" && "$val" != "permanent" && "$val" != "--" ]]; then
+                report WARN "当前连接 [$conn] 的 MAC 策略为 $val（期望 permanent）"
+            fi
+        fi
+    fi
+}
+
 run_diagnostics() {
     detect_chip
     detect_board_nvram
@@ -214,6 +268,7 @@ run_diagnostics() {
     check_nvram
     check_powersave
     check_persistence
+    check_watchdog
     echo "----------------------------------------------"
     if [[ $ISSUES -eq 0 ]]; then
         echo "结论: 未发现明显问题"
@@ -321,7 +376,7 @@ fix_persistence() {
     log INFO "写入监管域与省电的持久化配置"
     mkdir -p "$(dirname "$UDEV_RULE")" "$(dirname "$NM_CONF")" "$(dirname "$CRDA_CONF")" 2>/dev/null || true
     local iwbin
-    iwbin=$(command -v iw 2>/dev/null || echo /usr/sbin/iw)
+    iwbin=$(iw_bin) || iwbin="/usr/sbin/iw"
 
     backup_file "$UDEV_RULE"
     printf 'ACTION=="add", SUBSYSTEM=="ieee80211", RUN+="%s reg set CN"\n' "$iwbin" > "$UDEV_RULE"
@@ -342,17 +397,24 @@ fix_persistence() {
 
 reload_driver() {
     log INFO "重新加载 brcmfmac 驱动与 NetworkManager"
-    modprobe -r brcmfmac >/dev/null 2>&1 || log WARN "驱动卸载失败（可能内建或正在使用）"
+    local unloaded=1
+    if ! modprobe -r brcmfmac >/dev/null 2>&1; then
+        unloaded=0
+        log WARN "驱动卸载失败（可能内建或正在使用）"
+        log WARN "注意：若刚替换过固件或 NVRAM，新文件要等重启内核才会生效；请通过网线/本地终端重启，再运行 --check 确认 wlan0 与 dmesg 的 Firmware 行"
+    fi
     sleep 2
     modprobe brcmfmac >/dev/null 2>&1 || log WARN "驱动加载失败，建议重启"
     systemctl restart NetworkManager >/dev/null 2>&1 || log WARN "NetworkManager 重启失败"
-    log WARN "regulatory.db 需重启内核才会重新校验；建议稍后重启设备并再次 --check"
+    if [[ $unloaded -eq 1 ]]; then
+        log WARN "regulatory.db 需重启内核才会重新校验；建议稍后重启设备并再次 --check"
+    fi
 }
 
 # ------------------- OTA 后开机恢复（供 systemd 调用）-------------------
 repair_if_needed() {
     log INFO "开机校验：检查 OTA 后修复文件是否仍在"
-    local restored=0 f src
+    local restored=0 f src dest
     for f in regulatory.db regulatory.db.p7s "${CHIP}-sdio.clm_blob"; do
         src="$CACHE_DIR/$f"
         [[ -s "$src" ]] || continue
@@ -361,25 +423,40 @@ repair_if_needed() {
             *) dest="$BRCM_DIR/$f" ;;
         esac
         if ! cmp -s "$src" "$dest" 2>/dev/null; then
-            backup_file "$dest"
+            # OTA 覆盖后的副本不是有效旧版，不写 BACKUP_DIR 避免污染备份选择
             install -m 644 "$src" "$dest"
             log INFO "已从缓存恢复: $dest"
             restored=$((restored + 1))
         fi
     done
 
-    local iwbin
-    iwbin=$(command -v iw 2>/dev/null || echo /usr/sbin/iw)
-    if [[ ! -f "$UDEV_RULE" ]] && [[ -s "$CACHE_DIR/regulatory.db" ]]; then
+    local iwbin rule_line
+    iwbin=$(iw_bin) || iwbin="/usr/sbin/iw"
+    rule_line="ACTION==\"add\", SUBSYSTEM==\"ieee80211\", RUN+=\"$iwbin reg set CN\""
+    # 按内容校验，而非只判断文件是否存在：OTA 可能覆盖文件但保留同名文件
+    if [[ -s "$CACHE_DIR/regulatory.db" ]] && \
+       { [[ ! -f "$UDEV_RULE" ]] || ! grep -Fq 'SUBSYSTEM=="ieee80211"' "$UDEV_RULE" || ! grep -Fq "$iwbin reg set CN" "$UDEV_RULE"; }; then
         mkdir -p "$(dirname "$UDEV_RULE")"
-        printf 'ACTION=="add", SUBSYSTEM=="ieee80211", RUN+="%s reg set CN"\n' "$iwbin" > "$UDEV_RULE"
-        log INFO "已恢复 udev 监管域规则"
+        printf '%s\n' "$rule_line" > "$UDEV_RULE"
+        chmod 644 "$UDEV_RULE"
+        log INFO "已恢复 udev 监管域规则（内容校验未通过）"
         restored=$((restored + 1))
     fi
-    if [[ ! -f "$NM_CONF" ]]; then
+    if [[ ! -f "$CRDA_CONF" ]] || ! grep -qx 'REGDOMAIN=CN' "$CRDA_CONF" 2>/dev/null; then
+        mkdir -p "$(dirname "$CRDA_CONF")"
+        if grep -q '^REGDOMAIN=' "$CRDA_CONF" 2>/dev/null; then
+            sed -i -E 's/^REGDOMAIN=.*/REGDOMAIN=CN/' "$CRDA_CONF"
+        else
+            echo 'REGDOMAIN=CN' >> "$CRDA_CONF"
+        fi
+        log INFO "已恢复 CRDA 监管域配置（内容校验未通过）"
+        restored=$((restored + 1))
+    fi
+    if [[ ! -f "$NM_CONF" ]] || ! grep -q 'wifi.powersave=2' "$NM_CONF" 2>/dev/null; then
         mkdir -p "$(dirname "$NM_CONF")"
-        printf '[connection]\nwifi.powersave=2\n' > "$NM_CONF"
-        log INFO "已恢复 NetworkManager 省电配置"
+        printf '# 由 %s 生成：BCM4339 关闭 WiFi 省电\n[connection]\nwifi.powersave=2\n' "$NAME" > "$NM_CONF"
+        chmod 644 "$NM_CONF"
+        log INFO "已恢复 NetworkManager 省电配置（内容校验未通过）"
         restored=$((restored + 1))
     fi
     log INFO "开机校验完成，恢复 $restored 项"
@@ -420,6 +497,9 @@ usage() {
   regulatory.db.p7s                          (必需)
   <芯片>-sdio.clm_blob                       (可选；BCM4339 官方源无此文件)
   <芯片>-sdio.<板型>.bin                     (板级 NVRAM，可选，有则一起安装)
+
+注意: 本脚本不替换无线固件 <芯片>-sdio.bin。请保留系统原厂固件；
+      实测 Android bcmdhd 固件会导致 brcmfmac 在 preinit 阶段失败、无法创建 wlan0。
 EOF
 }
 
@@ -459,10 +539,11 @@ case "${1:---check}" in
                 log WARN "本地目录中未找到必需文件 $f"
             fi
         done
-        # 板级 NVRAM：把离线目录里任意 <chip>-sdio.<板型>.bin 载入缓存
+        # 板级 NVRAM：把离线目录里任意 <chip>-sdio.<板型>.bin 载入缓存（跳过软链、校验 NVRAM 键值）
         bnv=""
         for bnv in "$LOCAL_DIR"/"${CHIP}"-sdio.*.bin; do
-            [[ -s "$bnv" ]] || continue
+            [[ -f "$bnv" && ! -L "$bnv" ]] || continue
+            head -c 4096 "$bnv" 2>/dev/null | grep -qE '^(boardtype|ccode|sromrev|devid)=' || continue
             install -m 644 "$bnv" "$CACHE_DIR/${bnv##*/}"
             BOARD_NVRAM="${bnv##*/}"
             log INFO "已载入缓存: $BOARD_NVRAM"

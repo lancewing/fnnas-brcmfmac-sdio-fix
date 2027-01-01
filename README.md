@@ -142,7 +142,24 @@ cd /path/to/wifi-watchdog
 sudo bash install.sh --enable-watchdog
 ```
 
-默认不加 `--enable-watchdog` 只安装文件、不启用守护。详见 [方案 B 文档](watchdog/README.md)。
+默认不加 `--enable-watchdog` 只安装文件、不启用守护；**按[实测建议](#实测建议强烈建议启用方案-b)，推荐直接加上该参数启用**。详见 [方案 B 文档](watchdog/README.md)。
+
+### 实测建议：强烈建议启用方案 B
+
+在荐片盒子（`JP-TVbox,rk3566` / BCM4339 + FNOS）上的一次实测故障（2026-12-22 22:52）给出了很直接的结论：
+
+- 当时**方案 A 已正确安装并生效**（`regulatory.db` 签名修复正常、开机 oneshot 校验「恢复 0 项」），系统全程存活——`syslog` 连续无中断、无 OOM / panic / 磁盘满；
+- 但**方案 B 未启用**，于是 AP 侧一次 `CTRL-EVENT-DISCONNECTED reason=1` 后，接连出现 `ASSOC-REJECT status_code=16`、`4-Way Handshake failed` → `no-secrets`，随后陷入每 **6 分 55 秒**一次的随机 MAC 扫描循环，整机在线却网络上不可达，**连续失联约 3 天，最终只能断电重启恢复**；
+- 断电重启后连接立即恢复。
+
+驱动层修复解决的是底层参数，不能替代运行期自愈。只要 WiFi 是设备唯一的联网路径，就建议装完方案 A 后一并启用方案 B：
+
+```bash
+cd /path/to/fnnas-brcmfmac-sdio-fix
+sudo bash watchdog/install.sh --enable-watchdog
+```
+
+启用时会写入「禁用随机 MAC」的 NetworkManager 配置、固定连接为真实 MAC 并启动守护（会短暂断网约 5 秒）；启动即复查 MAC 策略，对 `no-secrets` 凭据失效态直接重置网络服务，并做周期健康检测与分级修复。守护代码仍保持**默认不启用**的约定，不擅自改动既有网络配置。若条件允许改接 `eth0` 有线，可从根源上消除 WiFi 单点故障，但仍建议保留守护作为兜底。
 
 ### 验证结果
 
@@ -150,8 +167,20 @@ sudo bash install.sh --enable-watchdog
 sudo /usr/local/sbin/fnnas-brcmfmac-sdio-fix --check   # 期望无 [FAIL]；独立 CLM 缺失为可选提示
 iw reg get | head -3                                 # 期望 country CN
 sudo dmesg | grep -E 'regulatory|clm_blob'            # 期望无签名错误；BCM4339 的 clm_blob 提示可忽略
+sudo dmesg | grep 'Firmware: BCM'                     # 期望打印固件版本；缺失说明驱动未完成初始化
 iw dev wlan0 link                                     # 持续稳定，不再周期性断开
 ```
+
+### 实测警告：不要替换 BCM4339 固件 `.bin`
+
+2027-01-01 在本机型上做过两组受控实验（均通过网线兜底并完整还原）：
+
+- 仅把 `/lib/firmware/brcm/brcmfmac4339-sdio.bin` 换成从同型号 Android EMMC 备份提取的 `fw_bcm4339a0_ag.bin`（`Version: 6.37.45.15`，面向 `bcmdhd`），保留原厂通用 `.txt` NVRAM；
+- 同时换上该固件与 Android 配套的板级 NVRAM `brcmfmac4339-sdio.JP-TVbox,rk3566.bin`。
+
+**两组均在重启后失败**：`dmesg` 只打印 `brcmf_fw_alloc_request: using brcm/brcmfmac4339-sdio`，再无 `brcmf_c_preinit_dcmds: Firmware:` 行，`wlan0` 未被创建；更换 NVRAM 不改变结果。还原 FNOS 原厂固件（`6.37.32.RC23.34.42`）后立刻恢复。
+
+因此：**`bcmdhd` 的 Android 固件不可用于 FNOS 的 brcmfmac 驱动**，板级 NVRAM 也非本机必需——原厂固件 + 通用 `brcmfmac4339-sdio.txt`（`country=CN`）即稳定。本脚本不替换固件 `.bin`；`--check` 会核对已加载固件版本，若驱动未打印 `Firmware:` 行会直接报 `[FAIL]`，便于快速定位。
 
 ---
 
